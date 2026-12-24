@@ -246,20 +246,20 @@ lexer_next :: proc(l: ^Lexer) -> Maybe(Token) {
 Op_Kind :: enum u8 { // odinfmt: disable
 
 	// Literals and constants
-	INT, // operand: lit i64
-	STR, // operand: index into constant pool
+  INT, // operand: lit i64
+  STR, // operand: index into constant pool
 
-	// Stack manipulation
-	DUP,  // a -- a a
-	DROP, // a --
-	SWAP, // a b -- b a
-	OVER, // a b -- a b a
+  // Stack manipulation
+  DUP,  // a -- a a
+  DROP, // a --
+  SWAP, // a b -- b a
+  OVER, // a b -- a b a
 
   // Debugging
   DUMP, // prints <top>
 
-	// Arithmetic and comparison
-	ADD, SUB, MUL, DIV,
+  // Arithmetic and comparison
+  ADD, SUB, MUL, DIV,
   EQ, NE, GT, GE, LT, LE,
 
   // Control flow
