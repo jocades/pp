@@ -349,6 +349,9 @@ lookup_intrinsic :: proc(word: string) -> (Op_Kind, bool) {
 compile :: proc(text: string) -> Program {
   program: Program
 
+  blocks := make([dynamic]int, context.temp_allocator)
+  defer free_all(context.temp_allocator)
+
   l := lexer_init(text)
   for {
     tok := lexer_next(&l).? or_break
@@ -359,10 +362,29 @@ compile :: proc(text: string) -> Program {
       ensure(ok)
       append(&program.ops, {.INT, num})
 
-    case .WORD:
-      kind, ok := lookup_intrinsic(tok.text)
-      if !ok do fmt.panicf("unkown word '%s'", tok.text)
-      append(&program.ops, {kind, 0})
+    case .WORD: switch tok.text {
+        case "if":
+          append(&blocks, len(program.ops))
+          append(&program.ops, {.IF, 0})
+
+        case "end":
+          if len(blocks) == 0 do fmt.panicf("block mismatch")
+
+          index := pop_dynamic_array(&blocks)
+          op := &program.ops[index]
+
+          #partial switch op.kind {
+          case .IF:
+            op.operand = i64(len(program.ops))
+            append(&program.ops, {.END, 0})
+          case: fmt.panicf("unexpected opener for 'end'")
+          }
+
+        case:
+          kind, ok := lookup_intrinsic(tok.text)
+          if !ok do fmt.panicf("unknown word '%s'", tok.text)
+          append(&program.ops, {kind, 0})
+        }
 
     case .ERROR:
     case .STRING:
@@ -417,8 +439,10 @@ execute :: proc(program: Program, opts: Sim_Opts) {
   for vm.ip < len(vm.ops) {
     op := vm.ops[vm.ip]
 
-    fmt.println(vm.stack[:vm.sp])
-    dump_op(vm.ip, op)
+    if opts.trace {
+      fmt.printfln("--  %v", vm.stack[:vm.sp])
+      dump_op(vm.ip, op)
+    }
 
     vm.ip += 1
 
@@ -457,17 +481,18 @@ execute :: proc(program: Program, opts: Sim_Opts) {
     case .LE:
       b, a := pop(), pop(); push(i64(a <= b))
 
-    case .IF:
-
     case .DUMP: fmt.println(pop())
 
-    case .RET: break
+    // -- control flow --
+    case .IF: if pop() == 0 do vm.ip = int(op.operand)
+    case .END: if op.operand != 0 do vm.ip = int(op.operand)
 
     case .ELSE:
     case .WHILE:
     case .DO:
-    case .END:
+
     case .PREP_PROC:
+    case .RET: break
     case .CALL:
 
     case: fmt.panicf("todo(%v)", op.kind)
@@ -516,43 +541,62 @@ emit :: proc(program: Program, w: io.Writer) {
     printf(w, "  ldr %s, [x28, #-8]!", reg)
   }
 
+  peek :: proc(w: io.Writer, reg: string, n := 1) {
+    printf(w, "  ldr %s, [x28, #-%d]", reg, 8 * n)
+  }
+
+  bin :: proc(w: io.Writer, bin_op: string) {
+    printf(w, "  ldr x9, [x28, #-8]!")
+    printf(w, "  ldr x8, [x28, #-8]")
+    printf(w, "  %s x8, x8, x9", bin_op)
+    printf(w, "  str x8, [x28, #-8]")
+  }
+
+  cmp :: proc(w: io.Writer, cmp_op: string) {
+    printf(w, "  ldr x9, [x28, #-8]!")
+    printf(w, "  ldr x8, [x28, #-8]")
+    printf(w, "  cmp x8, x9")
+    printf(w, "  cset x8, %s", cmp_op)
+    printf(w, "  str x8, [x28, #-8]")
+  }
+
   for op, ip in program.ops {
     printf(w, "LOP_%d: ; %v", ip, op)
     switch op.kind {
     case .INT:
-      printf(w, "  mov x0, #%d", op.operand)
-      printf(w, "  str x0, [x28], #8") // store x0 at dsp, then increment dsp by a word
+      printf(w, "  mov x8, #%d", op.operand)
+      printf(w, "  str x8, [x28], #8") // store x0 at dsp, then increment dsp by a word
     case .STR:
+
     case .DUP:
     case .DROP:
     case .SWAP:
     case .OVER:
     case .DUMP:
       printf(w, "  ldr x0, [x28, #-8]!")
-      printf(w, "  bl _dump")
-    case .ADD:
-      // printfln(w, "  ldr x1, [x28, #-8]!")
-      // printfln(w, "  ldr x0, [x28, #-8]!")
-      // printfln(w, "  add x0, x0, x1")
-      // printfln(w, "  str x0, [x28], #8")
-      printf(w, "  ldr x1, [x28, #-8]!")
-      printf(w, "  ldr x0, [x28, #-8]")
-      printf(w, "  add x0, x0, x1")
-      printf(w, "  str x0, [x28, #-8]")
-    case .SUB:
-    case .MUL:
-    case .DIV:
-    case .EQ:
-    case .NE:
-    case .GT:
-    case .GE:
-    case .LT:
-    case .LE:
+      printf(w, "  bl _dump") // provided in `runtime.c`
+
+    case .ADD: bin(w, "add")
+    case .SUB: bin(w, "sub")
+    case .MUL: bin(w, "mul")
+    case .DIV: panic("todo(divmod?)")
+
+    case .EQ: cmp(w, "eq")
+    case .NE: cmp(w, "ne")
+    case .GT: cmp(w, "gt")
+    case .GE: cmp(w, "ge")
+    case .LT: cmp(w, "lt")
+    case .LE: cmp(w, "le")
+
     case .IF:
+      printf(w, "  ldr x8, [x28, #-8]!")
+      printf(w, "  cbz x8, LOP_%d", op.operand)
+
+    case .END: if op.operand != 0 do printf(w, "  b .LOP_%d", op.operand)
+
     case .ELSE:
     case .WHILE:
     case .DO:
-    case .END:
     case .PREP_PROC:
     case .CALL:
     case .RET:
