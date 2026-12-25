@@ -1,6 +1,7 @@
 .bss
 .align 4
 stack: .skip 65536
+memory: .skip 1048576
 
 .text
 .global _main
@@ -16,8 +17,8 @@ LOP_0: ; Op{code = "INT", operand = 0}
 LOP_1: ; Op{code = "DUP", operand = 0}
   ldr x8, [x28, #-8]
   str x8, [x28], #8
-LOP_2: ; Op{code = "INT", operand = 5}
-  mov x8, #5
+LOP_2: ; Op{code = "INT", operand = 2}
+  mov x8, #2
   str x8, [x28], #8
 LOP_3: ; Op{code = "LT", operand = 0}
   ldr x9, [x28, #-8]!

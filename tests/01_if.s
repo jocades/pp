@@ -1,6 +1,8 @@
 .bss
 .align 4
 stack: .skip 65536
+memory: .skip 1048576
+
 .text
 .global _main
 .align 2

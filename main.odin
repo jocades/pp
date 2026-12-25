@@ -9,6 +9,7 @@ import "core:os"
 import "core:path/filepath"
 import "core:strconv"
 import "core:strings"
+import "core:sys/posix"
 
 main :: proc() {
   exe := os.args[0]
@@ -269,10 +270,14 @@ Op_Code :: enum u8 { // odinfmt: disable
   INC,  // a -- (a+1)
   DEC,  // a -- (a-1)
 
-  // memory and syscalls
-  MEM, // pushes the memory pointer onto the stack
+  // memory
+  MEM,            // pushes the memory pointer onto the stack
   LOAD8, STORE8,
   LOAD64, STORE64,
+
+  // syscalls
+  SYSCALL1,
+  SYSCALL3,
 
   // Debugging
   DUMP, // prints <top>
@@ -354,8 +359,8 @@ INTRINSICS :: []Intrinsic_Entry {
   {"!8", .STORE8},
   {"@64", .LOAD64},
   {"!64", .STORE64},
-  // {"syscall1", .SYSCALL1},
-  // {"syscall3", .SYSCALL3},
+  {"syscall1", .SYSCALL1},
+  {"syscall3", .SYSCALL3},
 }
 
 lookup_intrinsic :: proc(word: string) -> (Op_Code, bool) {
@@ -476,6 +481,7 @@ execute :: proc(program: Program, opts: Sim_Opts) {
   vm.ip = 0
   vm.stack = {}
   vm.sp = 0
+  vm.memory = {}
 
   push :: #force_inline proc(v: i64) {
     vm.stack[vm.sp] = v
@@ -546,6 +552,19 @@ execute :: proc(program: Program, opts: Sim_Opts) {
       check_memory_bounds(addr, 8)
       push((^i64)(&vm.memory[addr])^)
 
+    // syscalls
+    case .SYSCALL1:
+    case .SYSCALL3:
+      sys_num := pop()
+      arg1, arg2, arg3 := pop(), pop(), pop()
+      switch sys_num {
+      case 4:
+        // macos SYS_write
+        n := posix.write(posix.FD(arg1), &vm.memory[arg2], uint(arg3))
+        push(i64(n))
+      case: fmt.panicf("unsupported syscall3: %d", sys_num)
+      }
+
     // -- binary ops --
     case .ADD:
       b, a := pop(), peek(); put(a + b)
@@ -602,6 +621,7 @@ SETUP := """
 .bss
 .align 4
 stack: .skip 65536
+memory: .skip 1048576
 
 .text
 .global _main
@@ -627,8 +647,12 @@ emit :: proc(program: Program, w: io.Writer) {
     printf(w, "  ldr %s, [x28, #-8]!", reg)
   }
 
-  peek :: proc(w: io.Writer, reg: string, n := 1) {
-    printf(w, "  ldr %s, [x28, #-%d]", reg, 8 * n)
+  peek :: proc(w: io.Writer, reg: string, n := 0) {
+    printf(w, "  ldr %s, [x28, #-%d]", reg, 8 + 8 * n)
+  }
+
+  put :: proc(w: io.Writer, reg: string, n := 0) {
+    printf(w, "  str %s, [x28, #-%d]", reg, 8 + 8 * n)
   }
 
   bin :: proc(w: io.Writer, bin_op: string) {
@@ -636,6 +660,10 @@ emit :: proc(program: Program, w: io.Writer) {
     printf(w, "  ldr x8, [x28, #-8]")
     printf(w, "  %s x8, x8, x9", bin_op)
     printf(w, "  str x8, [x28, #-8]")
+    // pop(w, "x9")
+    // peek(w, "x8")
+    // printf(w, "  %s x8, x8, x9", bin_op)
+    // put(w, "x8")
   }
 
   cmp :: proc(w: io.Writer, cmp_op: string) {
@@ -649,11 +677,13 @@ emit :: proc(program: Program, w: io.Writer) {
   for op, ip in program.ops {
     printf(w, "LOP_%d: ; %v", ip, op)
     switch op.code {
+    // -- constants --
     case .INT:
       printf(w, "  mov x8, #%d", op.operand)
-      printf(w, "  str x8, [x28], #8") // store x0 at dsp, then increment dsp by a word
+      printf(w, "  str x8, [x28], #8") // store x9 at dsp, then increment dsp by a word
     case .STR:
 
+    // -- stack ops --
     case .DUP:
       printf(w, "  ldr x8, [x28, #-8]")
       printf(w, "  str x8, [x28], #8")
@@ -661,7 +691,17 @@ emit :: proc(program: Program, w: io.Writer) {
     case .DROP: printf(w, "  sub x28, x28, #8")
 
     case .SWAP:
+      // peek(w, "x9", 0); peek(w, "x8", 1)
+      // put(w, "x9", 1); put(w, "x8", 0)
+      printf(w, "  ldr x9, [x28, #-8]")
+      printf(w, "  ldr x8, [x28, #-16]")
+      printf(w, "  str x9, [x28, #-16]")
+      printf(w, "  str x8, [x28, #-8]")
+
     case .OVER:
+      peek(w, "x8", 1)
+      push(w, "x8")
+
     case .DUMP:
       printf(w, "  ldr x0, [x28, #-8]!")
       printf(w, "  bl _dump") // provided in `runtime.c`
@@ -675,6 +715,29 @@ emit :: proc(program: Program, w: io.Writer) {
       printf(w, "  sub x8, x8, #1")
       printf(w, "  str x8, [x28, #-8]")
 
+    // -- mem ops --
+    case .MEM:
+      print(w, "  adrp x8, memory@PAGE")
+      print(w, "  add  x8, x8, memory@PAGEOFF")
+      print(w, "  str  x8, [x28], #8")
+    case .STORE8:
+      pop(w, "x8") // addr
+      pop(w, "x9") // val
+      print(w, "  strb w9, [x8]") // write lowest 8 bits of x9 to [x8]
+    case .LOAD8:
+      peek(w, "x8") // addr
+      print(w, "  ldrb w8, [x8]") // load 1 byte, zero-exending 8..63 of x8
+      put(w, "x8")
+    case .STORE64:
+      pop(w, "x8")
+      pop(w, "x9")
+      print(w, "  str x9, [x8]")
+    case .LOAD64:
+      peek(w, "x8")
+      print(w, "  ldr x8, [x8]")
+      put(w, "x8")
+
+    // -- binary ops --
     case .ADD: bin(w, "add")
     case .SUB: bin(w, "sub")
     case .MUL: bin(w, "mul")
@@ -687,6 +750,7 @@ emit :: proc(program: Program, w: io.Writer) {
     case .LT: cmp(w, "lt")
     case .LE: cmp(w, "le")
 
+    // -- control flow --
     case .JUMP: printf(w, "  b LOP_%d", op.operand)
     case .JUMPZ:
       printf(w, "  ldr x8, [x28, #-8]!")
@@ -695,11 +759,8 @@ emit :: proc(program: Program, w: io.Writer) {
     case .PREP_PROC:
     case .CALL:
     case .RET:
-    case .MEM:
-    case .LOAD8:
-    case .STORE8:
-    case .LOAD64:
-    case .STORE64:
+    case .SYSCALL1:
+    case .SYSCALL3:
     }
   }
 
