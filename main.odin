@@ -737,6 +737,16 @@ emit :: proc(program: Program, w: io.Writer) {
       print(w, "  ldr x8, [x8]")
       put(w, "x8")
 
+    // -- syscalls --
+    case .SYSCALL1:
+    case .SYSCALL3:
+      pop(w, "x16") // sys_num
+      pop(w, "x0") // args
+      pop(w, "x1")
+      pop(w, "x2")
+      print(w, "  svc #0x80")
+      push(w, "x0")
+
     // -- binary ops --
     case .ADD: bin(w, "add")
     case .SUB: bin(w, "sub")
@@ -759,8 +769,6 @@ emit :: proc(program: Program, w: io.Writer) {
     case .PREP_PROC:
     case .CALL:
     case .RET:
-    case .SYSCALL1:
-    case .SYSCALL3:
     }
   }
 
