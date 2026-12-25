@@ -266,6 +266,13 @@ Op_Code :: enum u8 { // odinfmt: disable
   DROP, // a --
   SWAP, // a b -- b a
   OVER, // a b -- a b a
+  INC,  // a -- (a+1)
+  DEC,  // a -- (a-1)
+
+  // memory and syscalls
+  MEM, // pushes the memory pointer onto the stack
+  LOAD8, STORE8,
+  LOAD64, STORE64,
 
   // Debugging
   DUMP, // prints <top>
@@ -277,12 +284,6 @@ Op_Code :: enum u8 { // odinfmt: disable
   // Control flow
   JUMP,  // operand: unconditonal jump to target IP
   JUMPZ, // operand: jump to target IP if <top> == 0
-
-  // IF,    // operand: jump target IP if <top> == 0
-  // ELSE,  // operand: unconditonal jump to target IP
-  // WHILE, // marker label for loop start
-  // DO,    // operand: jump target IP past `END` if <top> == 0
-  // END,   // operand: jupm target IP (back to `WHILE` if closing a loop, else 0)
 
   // Procedures
   PREP_PROC, // operand: proc_id (marks entry label)
@@ -345,11 +346,14 @@ INTRINSICS :: []Intrinsic_Entry {
   {"drop", .DROP},
   {"swap", .SWAP},
   {"over", .OVER},
+  {"inc", .INC},
+  {"dec", .DEC},
   {".", .DUMP},
-  // {"@8", .LOAD8},
-  // {"!8", .STORE8},
-  // {"@64", .LOAD64},
-  // {"!64", .STORE64},
+  {"mem", .MEM},
+  {"@8", .LOAD8},
+  {"!8", .STORE8},
+  {"@64", .LOAD64},
+  {"!64", .STORE64},
   // {"syscall1", .SYSCALL1},
   // {"syscall3", .SYSCALL3},
 }
@@ -448,7 +452,7 @@ compile_file :: proc(path: string) -> Program {
   return compile(string(bytes))
 }
 
-STACK_CAP :: 8192 // 64 KB
+STACK_CAP :: 8192 // 64 KB data stack (8192 * sizeof(i64))
 MEM_CAP :: 1024 * 1024 // 1 MB linear memory
 
 VM :: struct {
@@ -456,9 +460,16 @@ VM :: struct {
   ip: int,
   stack: [STACK_CAP]i64,
   sp: int,
+  memory: [MEM_CAP]u8,
 }
 
 vm: VM
+
+check_memory_bounds :: proc(addr, size: i64) {
+  if addr < 0 || size < 0 || addr + size > MEM_CAP {
+    fmt.panicf("memory access out of bounds (addr=%d, size=%d)", addr, size)
+  }
+}
 
 execute :: proc(program: Program, opts: Sim_Opts) {
   vm.ops = program.ops[:]
@@ -480,7 +491,7 @@ execute :: proc(program: Program, opts: Sim_Opts) {
     return vm.stack[vm.sp - 1 - n]
   }
 
-  put :: #force_inline proc(n: int, v: i64) {
+  put :: #force_inline proc(v: i64, n := 0) {
     vm.stack[vm.sp - 1 - n] = v
   }
 
@@ -489,12 +500,13 @@ execute :: proc(program: Program, opts: Sim_Opts) {
 
     if opts.trace {
       fmt.printfln("--  %v", vm.stack[:vm.sp])
+      fmt.printfln("@@  %v", vm.memory[:20])
       dump_op(vm.ip, op)
     }
 
     vm.ip += 1
 
-    #partial switch op.code {
+    switch op.code {
     // -- constants --
     case .INT: push(op.operand)
     case .STR:
@@ -507,9 +519,37 @@ execute :: proc(program: Program, opts: Sim_Opts) {
       b, a := pop(), pop()
       push(b); push(a)
 
+    case .INC: put(peek() + 1)
+    case .DEC: put(peek() - 1)
+
+    // -- mem ops --
+    case .MEM: push(0) // push addr of start of memory
+
+    case .STORE8:
+      addr, val := pop(), pop()
+      check_memory_bounds(addr, 1)
+      vm.memory[addr] = u8(val & 0xff)
+
+    case .LOAD8:
+      // put(i64(vm.memory[peek()]))
+      addr := pop()
+      check_memory_bounds(addr, 1)
+      push(i64(vm.memory[addr]))
+
+    case .STORE64:
+      addr, val := pop(), pop()
+      check_memory_bounds(addr, 8)
+      (^i64)(&vm.memory[addr])^ = val
+
+    case .LOAD64:
+      addr := pop()
+      check_memory_bounds(addr, 8)
+      push((^i64)(&vm.memory[addr])^)
+
     // -- binary ops --
     case .ADD:
-      b, a := pop(), pop(); push(a + b)
+      b, a := pop(), peek(); put(a + b)
+    // b, a := pop(), pop(); push(a + b)
     case .SUB:
       b, a := pop(), pop(); push(a - b)
     case .MUL:
@@ -541,6 +581,11 @@ execute :: proc(program: Program, opts: Sim_Opts) {
 
     case: fmt.panicf("todo(%v)", op.code)
     }
+  }
+
+  if opts.trace {
+    fmt.printfln("--  %v", vm.stack[:vm.sp])
+    fmt.printfln("@@  %v", vm.memory[:20])
   }
 }
 
@@ -621,6 +666,15 @@ emit :: proc(program: Program, w: io.Writer) {
       printf(w, "  ldr x0, [x28, #-8]!")
       printf(w, "  bl _dump") // provided in `runtime.c`
 
+    case .INC:
+      printf(w, "  ldr x8, [x28, #-8]")
+      printf(w, "  add x8, x8, #1")
+      printf(w, "  str x8, [x28, #-8]")
+    case .DEC:
+      printf(w, "  ldr x8, [x28, #-8]")
+      printf(w, "  sub x8, x8, #1")
+      printf(w, "  str x8, [x28, #-8]")
+
     case .ADD: bin(w, "add")
     case .SUB: bin(w, "sub")
     case .MUL: bin(w, "mul")
@@ -641,6 +695,11 @@ emit :: proc(program: Program, w: io.Writer) {
     case .PREP_PROC:
     case .CALL:
     case .RET:
+    case .MEM:
+    case .LOAD8:
+    case .STORE8:
+    case .LOAD64:
+    case .STORE64:
     }
   }
 

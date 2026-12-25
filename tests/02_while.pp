@@ -1,4 +1,4 @@
-0 while dup 5 < do
+0 while dup 2 < do
   dup .
-  1 +
+  inc
 end drop

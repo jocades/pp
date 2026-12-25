@@ -25,28 +25,24 @@ LOP_3: ; Op{code = "LT", operand = 0}
   cmp x8, x9
   cset x8, lt
   str x8, [x28, #-8]
-LOP_4: ; Op{code = "JUMPZ", operand = 10}
+LOP_4: ; Op{code = "JUMPZ", operand = 9}
   ldr x8, [x28, #-8]!
-  cbz x8, LOP_10
+  cbz x8, LOP_9
 LOP_5: ; Op{code = "DUP", operand = 0}
   ldr x8, [x28, #-8]
   str x8, [x28], #8
 LOP_6: ; Op{code = "DUMP", operand = 0}
   ldr x0, [x28, #-8]!
   bl _dump
-LOP_7: ; Op{code = "INT", operand = 1}
-  mov x8, #1
-  str x8, [x28], #8
-LOP_8: ; Op{code = "ADD", operand = 0}
-  ldr x9, [x28, #-8]!
+LOP_7: ; Op{code = "INC", operand = 0}
   ldr x8, [x28, #-8]
-  add x8, x8, x9
+  add x8, x8, #1
   str x8, [x28, #-8]
-LOP_9: ; Op{code = "JUMP", operand = 1}
+LOP_8: ; Op{code = "JUMP", operand = 1}
   b LOP_1
-LOP_10: ; Op{code = "DROP", operand = 0}
+LOP_9: ; Op{code = "DROP", operand = 0}
   sub x28, x28, #8
-LOP_11:
+LOP_10:
   ldp x29, x30, [sp], #16
   mov x0, #0
   ret
