@@ -10,11 +10,6 @@ import "core:path/filepath"
 import "core:strconv"
 import "core:strings"
 
-error :: proc(args: ..any) -> ! {
-  fmt.eprintln(..args)
-  os.exit(1)
-}
-
 main :: proc() {
   exe := os.args[0]
   if len(os.args) < 2 {
@@ -30,6 +25,7 @@ main :: proc() {
     flags.parse_or_exit(&opts, sub, .Unix)
 
     program := compile_file(opts.file)
+    if opts.code do dump(program.ops[:])
     execute(program, opts)
 
   case "com":
@@ -41,26 +37,41 @@ main :: proc() {
     sb := strings.builder_make()
     emit(program, strings.to_writer(&sb))
 
-    asm_out := change_file_ext(opts.file, ".asm")
+    asm_out := change_file_ext(opts.file, ".s")
     err := os.write_entire_file(asm_out, strings.to_string(sb))
     if err != nil do error("failed to write file:", err)
 
-    exe_out := remove_file_ext(opts.file)
-    p, serr := os.process_start({
-      command = {"clang", asm_out, "runtime.c", "-o", exe_out},
-      stdout = os.stdout,
-      stderr = os.stderr,
-    })
-    if serr != nil do error("failed to start process:", serr)
+    exe_out := change_file_ext(opts.file, ".out")
+    run_cmd("clang", asm_out, "runtime.c", "-o", exe_out)
 
-    state, werr := os.process_wait(p)
-    if werr != nil do error("failed to wait process:", werr)
+    if opts.run {
+      state := run_cmd(exe_out)
+      os.exit(state.exit_code)
+    }
 
   case:
     fmt.printfln("Unkown command '%s'\n", cmd)
     print_usage(exe)
     os.exit(1)
   }
+}
+
+run_cmd :: proc(command: ..string) -> os.Process_State {
+  p, serr := os.process_start({
+    command = command,
+    stdout = os.stdout,
+    stderr = os.stderr,
+  })
+  if serr != nil do error("failed to start process:", serr)
+
+  state, werr := os.process_wait(p)
+  if werr != nil do error("failed to wait process:", werr)
+  return state
+}
+
+error :: proc(args: ..any) -> ! {
+  fmt.eprintln(..args)
+  os.exit(1)
 }
 
 // === CLI ===
@@ -73,6 +84,7 @@ print_usage :: proc(exe: string) {
 
 Sim_Opts :: struct {
   file: string `args:"pos=0,required" usage:"Path to source file"`,
+  code: bool `args:"short=o" usage:"Print instructions before execution"`,
   trace: bool `args:"short=t" usage:"Print VM stack and instructions during execution"`,
   stack_size: int `args:"short=s" usage:"Data stack capacity (default: 1024)"`,
 }
@@ -243,7 +255,7 @@ lexer_next :: proc(l: ^Lexer) -> Maybe(Token) {
 
 // == COMPILER ==
 
-Op_Kind :: enum u8 { // odinfmt: disable
+Op_Code :: enum u8 { // odinfmt: disable
 
 	// Literals and constants
   INT, // operand: lit i64
@@ -263,11 +275,14 @@ Op_Kind :: enum u8 { // odinfmt: disable
   EQ, NE, GT, GE, LT, LE,
 
   // Control flow
-  IF,    // operand: jump target IP if <top> == 0
-  ELSE,  // operand: unconditonal jump to target IP
-  WHILE, // marker label for loop start
-  DO,    // operand: jump target IP past `END` if <top> == 0
-  END,   // operand: jupm target IP (back to `WHILE` if closing a loop, else 0)
+  JUMP,  // operand: unconditonal jump to target IP
+  JUMPZ, // operand: jump to target IP if <top> == 0
+
+  // IF,    // operand: jump target IP if <top> == 0
+  // ELSE,  // operand: unconditonal jump to target IP
+  // WHILE, // marker label for loop start
+  // DO,    // operand: jump target IP past `END` if <top> == 0
+  // END,   // operand: jupm target IP (back to `WHILE` if closing a loop, else 0)
 
   // Procedures
   PREP_PROC, // operand: proc_id (marks entry label)
@@ -277,13 +292,13 @@ Op_Kind :: enum u8 { // odinfmt: disable
 } // odinfmt: enable
 
 Op :: struct {
-  kind: Op_Kind,
+  code: Op_Code,
   operand: i64,
 }
 
-op_has_operand :: proc(kind: Op_Kind) -> bool {
-  #partial switch kind {
-  case .INT, .STR, .IF, .ELSE, .DO, .END, .PREP_PROC, .CALL: return true
+op_has_operand :: proc(code: Op_Code) -> bool {
+  #partial switch code {
+  case .INT, .STR, .JUMP, .JUMPZ, .PREP_PROC, .CALL: return true
   case: return false
   }
 }
@@ -293,8 +308,8 @@ dump :: proc(ops: []Op) {
 }
 
 dump_op :: proc(index: int, op: Op) {
-  fmt.printf("%02d  %-9v", index, op.kind)
-  if op_has_operand(op.kind) do fmt.printf("  %d", op.operand)
+  fmt.printf("%02d  %-9v", index, op.code)
+  if op_has_operand(op.code) do fmt.printf("  %d", op.operand)
   fmt.print("\n")
 }
 
@@ -312,7 +327,7 @@ Program :: struct {
 
 Intrinsic_Entry :: struct {
   name: string,
-  kind: Op_Kind,
+  code: Op_Code,
 }
 
 INTRINSICS :: []Intrinsic_Entry {
@@ -339,9 +354,9 @@ INTRINSICS :: []Intrinsic_Entry {
   // {"syscall3", .SYSCALL3},
 }
 
-lookup_intrinsic :: proc(word: string) -> (Op_Kind, bool) {
+lookup_intrinsic :: proc(word: string) -> (Op_Code, bool) {
   for entry in INTRINSICS {
-    if entry.name == word do return entry.kind, true
+    if entry.name == word do return entry.code, true
   }
   return nil, false
 }
@@ -349,7 +364,19 @@ lookup_intrinsic :: proc(word: string) -> (Op_Kind, bool) {
 compile :: proc(text: string) -> Program {
   program: Program
 
-  blocks := make([dynamic]int, context.temp_allocator)
+  Block_Kind :: enum {
+    IF,
+    ELSE,
+    WHILE,
+    DO,
+  }
+
+  Block :: struct {
+    kind: Block_Kind,
+    index: int,
+  }
+
+  blocks := make([dynamic]Block, context.temp_allocator)
   defer free_all(context.temp_allocator)
 
   l := lexer_init(text)
@@ -364,32 +391,53 @@ compile :: proc(text: string) -> Program {
 
     case .WORD: switch tok.text {
         case "if":
-          append(&blocks, len(program.ops))
-          append(&program.ops, {.IF, 0})
+          append(&blocks, {.IF, len(program.ops)})
+          append(&program.ops, {.JUMPZ, -1})
+
+        case "else":
+          if len(blocks) == 0 do fmt.panicf("block mismatch: 'else'")
+          block := pop(&blocks)
+          if block.kind != .IF {
+            fmt.panicf("block mismatch: 'else' without mactching 'if'")
+          }
+          program.ops[block.index].operand = i64(len(program.ops)) + 1
+          append(&blocks, {.ELSE, len(program.ops)})
+          append(&program.ops, {.JUMP, -1})
+
+        case "while": append(&blocks, {.WHILE, len(program.ops)})
+
+        case "do":
+          if len(blocks) == 0 do fmt.panicf("block mismatch: 'do'")
+          if blocks[len(blocks) - 1].kind != .WHILE {
+            fmt.panicf("block mismatch: 'do' without mactching 'while'")
+          }
+          append(&blocks, {.DO, len(program.ops)})
+          append(&program.ops, {.JUMPZ, -1})
 
         case "end":
-          if len(blocks) == 0 do fmt.panicf("block mismatch")
-
-          index := pop_dynamic_array(&blocks)
-          op := &program.ops[index]
-
-          #partial switch op.kind {
-          case .IF:
-            op.operand = i64(len(program.ops))
-            append(&program.ops, {.END, 0})
+          if len(blocks) == 0 do fmt.panicf("block mismatch: 'end'")
+          block := pop(&blocks)
+          #partial switch block.kind {
+          case .IF, .ELSE: program.ops[block.index].operand = i64(len(program.ops))
+          case .DO:
+            while_block := pop(&blocks)
+            program.ops[block.index].operand = i64(len(program.ops)) + 1
+            append(&program.ops, {.JUMP, i64(while_block.index)})
           case: fmt.panicf("unexpected opener for 'end'")
           }
 
         case:
-          kind, ok := lookup_intrinsic(tok.text)
+          code, ok := lookup_intrinsic(tok.text)
           if !ok do fmt.panicf("unknown word '%s'", tok.text)
-          append(&program.ops, {kind, 0})
+          append(&program.ops, {code, 0})
         }
 
     case .ERROR:
     case .STRING:
     }
   }
+
+  if len(blocks) != 0 do fmt.panicf("unclosed block")
 
   return program
 }
@@ -412,29 +460,29 @@ VM :: struct {
 
 vm: VM
 
-push :: #force_inline proc(v: i64) {
-  vm.stack[vm.sp] = v
-  vm.sp += 1
-}
-
-pop :: #force_inline proc() -> i64 {
-  vm.sp -= 1
-  return vm.stack[vm.sp]
-}
-
-peek :: #force_inline proc(n := 0) -> i64 {
-  return vm.stack[vm.sp - 1 - n]
-}
-
-put :: #force_inline proc(n: int, v: i64) {
-  vm.stack[vm.sp - 1 - n] = v
-}
-
 execute :: proc(program: Program, opts: Sim_Opts) {
   vm.ops = program.ops[:]
   vm.ip = 0
   vm.stack = {}
   vm.sp = 0
+
+  push :: #force_inline proc(v: i64) {
+    vm.stack[vm.sp] = v
+    vm.sp += 1
+  }
+
+  pop :: #force_inline proc() -> i64 {
+    vm.sp -= 1
+    return vm.stack[vm.sp]
+  }
+
+  peek :: #force_inline proc(n := 0) -> i64 {
+    return vm.stack[vm.sp - 1 - n]
+  }
+
+  put :: #force_inline proc(n: int, v: i64) {
+    vm.stack[vm.sp - 1 - n] = v
+  }
 
   for vm.ip < len(vm.ops) {
     op := vm.ops[vm.ip]
@@ -446,7 +494,7 @@ execute :: proc(program: Program, opts: Sim_Opts) {
 
     vm.ip += 1
 
-    #partial switch op.kind {
+    #partial switch op.code {
     // -- constants --
     case .INT: push(op.operand)
     case .STR:
@@ -484,18 +532,14 @@ execute :: proc(program: Program, opts: Sim_Opts) {
     case .DUMP: fmt.println(pop())
 
     // -- control flow --
-    case .IF: if pop() == 0 do vm.ip = int(op.operand)
-    case .END: if op.operand != 0 do vm.ip = int(op.operand)
-
-    case .ELSE:
-    case .WHILE:
-    case .DO:
+    case .JUMP: vm.ip = int(op.operand)
+    case .JUMPZ: if pop() == 0 do vm.ip = int(op.operand)
 
     case .PREP_PROC:
     case .RET: break
     case .CALL:
 
-    case: fmt.panicf("todo(%v)", op.kind)
+    case: fmt.panicf("todo(%v)", op.code)
     }
   }
 }
@@ -508,30 +552,27 @@ printf :: #force_inline proc(w: io.Writer, format: string, args: ..any) {
   fmt.wprintfln(w, format, ..args, flush = false)
 }
 
+@(rodata)
+SETUP := """
+.bss
+.align 4
+stack: .skip 65536
+
+.text
+.global _main
+.align 2
+_main:
+  adrp x28, stack@PAGE
+  add  x28, x28, stack@PAGEOFF
+  stp x29, x30, [sp, #-16]!
+  mov x29, sp
+"""
+
 emit :: proc(program: Program, w: io.Writer) {
   // use our own stack since arm64 requires the `sp` to be 16-byte aligned,
   // this way we have more control and do not waste space.
-  // from now on our 'data stack pointer' will be called `dsp`
-  _stack := """
-    .bss
-    .align 4
-    stack: .skip 65536
-    """
-
   // load the address of the data stack into register x28
-  _main := """
-    .text
-    .global _main
-    .align 2
-    _main:
-      adrp x28, stack@PAGE
-      add  x28, x28, stack@PAGEOFF
-      stp x29, x30, [sp, #-16]!
-      mov x29, sp
-    """
-
-  print(w, _stack)
-  print(w, _main)
+  print(w, SETUP)
 
   push :: proc(w: io.Writer, reg: string) {
     printf(w, "  str %s, [x28], #8", reg)
@@ -562,14 +603,18 @@ emit :: proc(program: Program, w: io.Writer) {
 
   for op, ip in program.ops {
     printf(w, "LOP_%d: ; %v", ip, op)
-    switch op.kind {
+    switch op.code {
     case .INT:
       printf(w, "  mov x8, #%d", op.operand)
       printf(w, "  str x8, [x28], #8") // store x0 at dsp, then increment dsp by a word
     case .STR:
 
     case .DUP:
-    case .DROP:
+      printf(w, "  ldr x8, [x28, #-8]")
+      printf(w, "  str x8, [x28], #8")
+
+    case .DROP: printf(w, "  sub x28, x28, #8")
+
     case .SWAP:
     case .OVER:
     case .DUMP:
@@ -588,21 +633,18 @@ emit :: proc(program: Program, w: io.Writer) {
     case .LT: cmp(w, "lt")
     case .LE: cmp(w, "le")
 
-    case .IF:
+    case .JUMP: printf(w, "  b LOP_%d", op.operand)
+    case .JUMPZ:
       printf(w, "  ldr x8, [x28, #-8]!")
       printf(w, "  cbz x8, LOP_%d", op.operand)
 
-    case .END: if op.operand != 0 do printf(w, "  b .LOP_%d", op.operand)
-
-    case .ELSE:
-    case .WHILE:
-    case .DO:
     case .PREP_PROC:
     case .CALL:
     case .RET:
     }
   }
 
+  printf(w, "LOP_%d:", len(program.ops))
   print(w, "  ldp x29, x30, [sp], #16")
   print(w, "  mov x0, #0")
   print(w, "  ret")
