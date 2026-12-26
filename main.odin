@@ -229,6 +229,28 @@ lexer_skip_whitespace :: proc(l: ^Lexer) {
   }
 }
 
+lexer_decode_string :: proc(l: ^Lexer) -> string {
+  // opening '"' already consumed
+  b := strings.builder_make()
+  for !lexer_is_eof(l) {
+    ch := lexer_eat(l)
+    if ch == '"' do return strings.to_string(b)
+    if ch != '\\' {strings.write_byte(&b, ch); continue}
+
+    esc := lexer_eat(l)
+    switch esc {
+    case 'n': strings.write_byte(&b, '\n')
+    case 't': strings.write_byte(&b, '\t')
+    case 'r': strings.write_byte(&b, '\r')
+    case '\\': strings.write_byte(&b, '\\')
+    case '"': strings.write_byte(&b, '"')
+    case '0': strings.write_byte(&b, 0)
+    case: fmt.panicf("unknown escape sequence '\\%c'", esc)
+    }
+  }
+  panic("unterminated string")
+}
+
 make_token :: proc(l: ^Lexer, kind: Token_Kind) -> Token {
   return {
     kind = kind,
@@ -244,10 +266,14 @@ lexer_next :: proc(l: ^Lexer) -> Maybe(Token) {
   if ch == 0 do return nil
 
   switch ch {
-  case '"': panic("todo(lex-string)")
+  case '"':
+    text := lexer_decode_string(l)
+    return Token{kind = .STRING, text = text}
+
   case '0' ..= '9':
     lexer_seek(l, is_digit)
     return make_token(l, .INTEGER)
+
   case:
     for !is_whitespace(lexer_peek(l)) && !lexer_is_eof(l) do lexer_eat(l)
     return make_token(l, .WORD)
@@ -259,28 +285,29 @@ lexer_next :: proc(l: ^Lexer) -> Maybe(Token) {
 Op_Code :: enum u8 { // odinfmt: disable
 
 	// Literals and constants
-  INT, // operand: lit i64
-  STR, // operand: index into constant pool
+  INT, // operand: lit i64 |> -- x
+  STR, // operand: index into constant pool |> -- len ptr
 
   // Stack manipulation
-  DUP,  // a -- a a
-  DROP, // a --
-  SWAP, // a b -- b a
-  OVER, // a b -- a b a
-  INC,  // a -- (a+1)
-  DEC,  // a -- (a-1)
+  DUP,  // |> a -- a a
+  DROP, // |> a --
+  SWAP, // |> a b -- b a
+  OVER, // |> a b -- a b a
+
+  INC,  // |> a -- a+1
+  DEC,  // |> a -- a-1
 
   // memory
-  MEM,            // pushes the memory pointer onto the stack
-  LOAD8, STORE8,
-  LOAD64, STORE64,
+  MEM,             // |> -- addr
+  LOAD8, LOAD64,   // |> ptr -- val
+  STORE8, STORE64, // |> val ptr --
 
   // syscalls
   SYSCALL1,
   SYSCALL3,
 
   // Debugging
-  DUMP, // prints <top>
+  DUMP, // prints <top> |> x --
 
   // Arithmetic and comparison
   ADD, SUB, MUL, DIV,
@@ -370,22 +397,28 @@ lookup_intrinsic :: proc(word: string) -> (Op_Code, bool) {
   return nil, false
 }
 
+Symbol_Tables :: struct {
+  routines: map[string]int, // name -> proc_id
+  strings: map[string]int, // string (dedup) -> index into program constants
+}
+
+Block_Kind :: enum {
+  IF,
+  ELSE,
+  WHILE,
+  DO,
+}
+
+Block :: struct {
+  kind: Block_Kind,
+  index: int,
+}
+
 compile :: proc(text: string) -> Program {
   program: Program
 
-  Block_Kind :: enum {
-    IF,
-    ELSE,
-    WHILE,
-    DO,
-  }
-
-  Block :: struct {
-    kind: Block_Kind,
-    index: int,
-  }
-
   blocks := make([dynamic]Block, context.temp_allocator)
+  symbols: Symbol_Tables
   defer free_all(context.temp_allocator)
 
   l := lexer_init(text)
@@ -397,6 +430,15 @@ compile :: proc(text: string) -> Program {
       num, ok := strconv.parse_i64(tok.text)
       ensure(ok)
       append(&program.ops, {.INT, num})
+
+    case .STRING:
+      index, exists := symbols.strings[tok.text]
+      if !exists {
+        index = len(program.constants)
+        append(&program.constants, tok.text)
+        symbols.strings[tok.text] = index
+      }
+      append(&program.ops, {.STR, i64(index)})
 
     case .WORD: switch tok.text {
         case "if":
@@ -442,7 +484,6 @@ compile :: proc(text: string) -> Program {
         }
 
     case .ERROR:
-    case .STRING:
     }
   }
 
@@ -466,6 +507,8 @@ VM :: struct {
   stack: [STACK_CAP]i64,
   sp: int,
   memory: [MEM_CAP]u8,
+  mem_start: int,
+  str_offsets: []i64, // constant string pool index -> offset in `memory`
 }
 
 vm: VM
@@ -477,11 +520,18 @@ check_memory_bounds :: proc(addr, size: i64) {
 }
 
 execute :: proc(program: Program, opts: Sim_Opts) {
+  mem.zero_item(&vm)
   vm.ops = program.ops[:]
-  vm.ip = 0
-  vm.stack = {}
-  vm.sp = 0
-  vm.memory = {}
+  vm.str_offsets = make([]i64, len(program.constants))
+
+  // use `memory` for constant strings for now
+  vm.mem_start = 1 // reserve 0 as nullptr
+  for str, i in program.constants {
+    if vm.mem_start + len(str) >= MEM_CAP do panic("constant string pool exceeds VM memory")
+    vm.str_offsets[i] = i64(vm.mem_start)
+    copy(vm.memory[vm.mem_start:], str)
+    vm.mem_start += len(str)
+  }
 
   push :: #force_inline proc(v: i64) {
     vm.stack[vm.sp] = v
@@ -516,6 +566,9 @@ execute :: proc(program: Program, opts: Sim_Opts) {
     // -- constants --
     case .INT: push(op.operand)
     case .STR:
+      str := program.constants[op.operand]
+      push(i64(len(str))) // push len
+      push(vm.str_offsets[op.operand]) // push ptr
 
     // -- stack ops --
     case .DUP: push(peek())
@@ -529,7 +582,7 @@ execute :: proc(program: Program, opts: Sim_Opts) {
     case .DEC: put(peek() - 1)
 
     // -- mem ops --
-    case .MEM: push(0) // push addr of start of memory
+    case .MEM: push(i64(vm.mem_start)) // push addr of start of memory
 
     case .STORE8:
       addr, val := pop(), pop()
@@ -674,13 +727,36 @@ emit :: proc(program: Program, w: io.Writer) {
     printf(w, "  str x8, [x28, #-8]")
   }
 
+  imm :: proc(w: io.Writer, reg: string, n: i64) {
+    // fast path: fits in signed or unsigned 16-bit immediate
+    if n >= -65536 && n <= 65535 {
+      printf(w, "  mov %s, #%d", reg, n)
+      return
+    }
+
+    // general 64-bit path (2–4 instructions): load 16-bit chunks
+    u := transmute(u64)n
+    first := true
+    for shift := u32(0); shift < 64; shift += 16 {
+      chunk := (u >> shift) & 0xffff
+      if chunk == 0 && !first do continue
+
+      if first {
+        printf(w, "  movz %s, #0x%x, lsl #%d", reg, chunk, shift)
+        first = false
+      } else {
+        printf(w, "  movk %s, #0x%x, lsl #%d", reg, chunk, shift)
+      }
+    }
+  }
+
   for op, ip in program.ops {
     printf(w, "LOP_%d: ; %v", ip, op)
     switch op.code {
     // -- constants --
     case .INT:
-      printf(w, "  mov x8, #%d", op.operand)
-      printf(w, "  str x8, [x28], #8") // store x9 at dsp, then increment dsp by a word
+      imm(w, "x8", op.operand)
+      printf(w, "  str x8, [x28], #8")
     case .STR:
 
     // -- stack ops --
