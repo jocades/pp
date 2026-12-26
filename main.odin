@@ -524,13 +524,14 @@ execute :: proc(program: Program, opts: Sim_Opts) {
   vm.ops = program.ops[:]
   vm.str_offsets = make([]i64, len(program.constants))
 
-  // use `memory` for constant strings for now
+  // use `memory` for constant strings with a hidden null terminator
   vm.mem_start = 1 // reserve 0 as nullptr
   for str, i in program.constants {
-    if vm.mem_start + len(str) >= MEM_CAP do panic("constant string pool exceeds VM memory")
+    if vm.mem_start + len(str) + 1 >= MEM_CAP do panic("constant string pool exceeds VM memory")
     vm.str_offsets[i] = i64(vm.mem_start)
     copy(vm.memory[vm.mem_start:], str)
-    vm.mem_start += len(str)
+    vm.memory[vm.mem_start + len(str)] = 0 // hidden null terminator
+    vm.mem_start += len(str) + 1
   }
 
   push :: #force_inline proc(v: i64) {
@@ -687,10 +688,20 @@ _main:
 """
 
 emit :: proc(program: Program, w: io.Writer) {
-  // use our own stack since arm64 requires the `sp` to be 16-byte aligned,
-  // this way we have more control and do not waste space.
-  // load the address of the data stack into register x28
-  print(w, SETUP)
+  // -- header --
+  // todo: make stack and memory configurable
+  print(w, ".bss\n.align 4")
+  print(w, "stack: .skip 65536") // use our own stack since arm64 requires the `sp` to be 16-byte aligned
+  print(w, "memory: .skip 1048576\n")
+
+  // -- main --
+  print(w, ".text\n.global _main\n.align 2\n_main:")
+  // setup x28 as our data stack pointer
+  print(w, "  adrp x28, stack@PAGE")
+  print(w, "  add  x28, x28, stack@PAGEOFF")
+  // epilogue
+  print(w, "  stp x29, x30, [sp, #-16]!") // subtract 16 from sp, then store FP (x29) and link register (x30) there
+  print(w, "  mov x29, sp") // point the frame pointer (x29) to this new stack frame (we dont really use locals though its good for lldb debugging)
 
   push :: proc(w: io.Writer, reg: string) {
     printf(w, "  str %s, [x28], #8", reg)
@@ -727,7 +738,7 @@ emit :: proc(program: Program, w: io.Writer) {
     printf(w, "  str x8, [x28, #-8]")
   }
 
-  imm :: proc(w: io.Writer, reg: string, n: i64) {
+  mov_imm :: proc(w: io.Writer, reg: string, n: i64) {
     // fast path: fits in signed or unsigned 16-bit immediate
     if n >= -65536 && n <= 65535 {
       printf(w, "  mov %s, #%d", reg, n)
@@ -755,9 +766,15 @@ emit :: proc(program: Program, w: io.Writer) {
     switch op.code {
     // -- constants --
     case .INT:
-      imm(w, "x8", op.operand)
+      mov_imm(w, "x8", op.operand)
       printf(w, "  str x8, [x28], #8")
     case .STR:
+      str := program.constants[op.operand]
+      mov_imm(w, "x8", i64(len(str)))
+      push(w, "x8")
+      printf(w, "  adrp x8, LSTR_%d@PAGE", op.operand)
+      printf(w, "  add  x8, x8, LSTR_%d@PAGEOFF", op.operand)
+      push(w, "x8")
 
     // -- stack ops --
     case .DUP:
@@ -851,13 +868,17 @@ emit :: proc(program: Program, w: io.Writer) {
   printf(w, "LOP_%d:", len(program.ops))
   print(w, "  ldp x29, x30, [sp], #16")
   print(w, "  mov x0, #0")
-  print(w, "  ret")
-  // for now just return the top of the stack
-  // printfln(w, "  ldr x0 [x28, #-8]")
-  // printfln(w, "  ret")
-  // printf(w, "  ldr x0, [x28, #-8]") // exit code
-  // printf(w, "  mov x16, #2") // sycall#1 = SYS_exit
-  // printf(w, "  svc #0x80") // interrupt
+  print(w, "  ret\n")
+
+  // -- rodata --
+  if len(program.constants) != 0 {
+    print(w, ".section __TEXT,__const")
+    for str, i in program.constants {
+      fmt.wprintf(w, "LSTR_%d: .byte ", i, flush = false)
+      for b in transmute([]u8)str do fmt.wprintf(w, "%d, ", b, flush = false)
+      print(w, "0") // hidden null terminator
+    }
+  }
 
   io.flush(w)
 }
