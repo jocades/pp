@@ -21,19 +21,26 @@ main :: proc() {
   cmd := os.args[1]
   sub := os.args[1:]
   switch cmd {
-  case "sim":
-    opts: Sim_Opts
+  case "emu":
+    opts: Emu_Opts
     flags.parse_or_exit(&opts, sub, .Unix)
 
-    program := compile_file(opts.file)
-    if opts.code do dump(program.ops[:])
-    execute(program, opts)
+    session: Session
+    session_init(&session)
+
+    program := compile_file(&session, opts.file)
+    if opts.dump do dump(program.ops[:])
+
+    emulate(program, opts)
 
   case "com":
     opts: Com_Opts
     flags.parse_or_exit(&opts, sub, .Unix)
 
-    program := compile_file(opts.file)
+    session: Session
+    session_init(&session)
+
+    program := compile_file(&session, opts.file)
 
     sb := strings.builder_make()
     emit(program, strings.to_writer(&sb))
@@ -79,13 +86,13 @@ error :: proc(args: ..any) -> ! {
 print_usage :: proc(exe: string) {
   fmt.eprintfln("Usage: %s <command> [options] <path>\n", exe)
   fmt.eprintln("Commands:")
-  fmt.eprintfln("  sim    Simulate the program in the VM", exe)
-  fmt.eprintfln("  com    Compile the program to a native executable", exe)
+  fmt.eprintfln("  com    Emulate the program in the VM")
+  fmt.eprintfln("  com    Compile the program to a native executable")
 }
 
-Sim_Opts :: struct {
+Emu_Opts :: struct {
   file: string `args:"pos=0,required" usage:"Path to source file"`,
-  code: bool `args:"short=o" usage:"Print instructions before execution"`,
+  dump: bool `args:"short=o" usage:"Print instructions before execution"`,
   trace: bool `args:"short=t" usage:"Print VM stack and instructions during execution"`,
   stack_size: int `args:"short=s" usage:"Data stack capacity (default: 1024)"`,
 }
@@ -134,6 +141,31 @@ Location :: struct {
   column: int,
 }
 
+gather_line_starts :: proc(text: string, allocator := context.allocator) -> []int {
+  line_starts := make([dynamic]int, allocator)
+  append(&line_starts, 0)
+  for i in 0 ..< len(text) {
+    if text[i] == '\n' do append(&line_starts, i + 1)
+  }
+  shrink(&line_starts)
+  return line_starts[:]
+}
+
+source_locate :: proc(source: Source, byte_offset: int) -> Location {
+  lo := 0
+  hi := len(source.line_starts) - 1
+  for lo < hi {
+    mid := (lo + hi + 1) >> 1
+    if source.line_starts[mid] <= byte_offset do lo = mid
+    else do hi = mid - 1
+  }
+  return {
+    path = source.path,
+    line = lo + 1,
+    column = byte_offset - source.line_starts[lo] + 1,
+  }
+}
+
 // === SESSION ===
 
 Error_Handler :: #type proc(loc: Location, format: string, args: ..any)
@@ -154,6 +186,22 @@ session_init :: proc(s: ^Session, on_error := default_error_handler) {
   s.err_count = 0
 }
 
+session_add_source :: proc(s: ^Session, path, text: string) -> Source_Id {
+  source_id := Source_Id(len(s.sources))
+  line_starts := gather_line_starts(text, s.allocator)
+  append(&s.sources, {path, text, line_starts})
+  return source_id
+}
+
+report_error :: proc(s: ^Session, span: Span, format: string, args: ..any) {
+  s.err_count += 1
+  if s.on_error != nil {
+    source := s.sources[span.source_id]
+    loc := source_locate(source, span.start)
+    s.on_error(loc, format, ..args)
+  }
+}
+
 default_error_handler :: proc(loc: Location, format: string, args: ..any) {
   fmt.eprintf("%s:%d:%d: error: ", loc.path, loc.line, loc.column)
   fmt.eprintfln(format, ..args)
@@ -162,34 +210,40 @@ default_error_handler :: proc(loc: Location, format: string, args: ..any) {
 // === LEXER ===
 
 Token_Kind :: enum {
+  EOF,
   ERROR,
   WORD,
   INTEGER,
   STRING,
 }
 
+Token_Value :: union {
+  i64, // integer or char
+  string, // unescaped string
+}
+
 Token :: struct {
   kind: Token_Kind,
-  text: string,
   span: Span,
+  text: string,
+  value: Token_Value,
 }
 
 Lexer :: struct {
   session: ^Session,
-  src_id: Source_Id,
+  source_id: Source_Id,
   text: string,
   start: int,
   cursor: int,
 }
 
-lexer_init :: proc(text: string) -> Lexer {
-  return {
-    text = text,
-  }
-}
-
 lexer_is_eof :: proc(l: ^Lexer) -> bool {
   return l.cursor >= len(l.text)
+}
+
+lexer_peek :: proc(l: ^Lexer) -> u8 {
+  if lexer_is_eof(l) do return 0
+  return l.text[l.cursor]
 }
 
 lexer_eat :: proc(l: ^Lexer) -> u8 {
@@ -198,13 +252,30 @@ lexer_eat :: proc(l: ^Lexer) -> u8 {
   return ch
 }
 
-lexer_peek :: proc(l: ^Lexer) -> u8 {
-  if lexer_is_eof(l) do return 0
-  return l.text[l.cursor]
-}
-
 lexer_seek :: proc(l: ^Lexer, pred: proc(_: u8) -> bool) {
   for pred(lexer_peek(l)) do lexer_eat(l)
+}
+
+lexer_current_span :: proc(l: ^Lexer) -> Span {
+  return {l.source_id, l.start, l.cursor}
+}
+
+lexer_current_text :: proc(l: ^Lexer) -> string {
+  return l.text[l.start:l.cursor]
+}
+
+make_token :: proc(l: ^Lexer, kind: Token_Kind, value: Token_Value = nil) -> Token {
+  return {
+    kind = kind,
+    span = lexer_current_span(l),
+    text = lexer_current_text(l),
+    value = value,
+  }
+}
+
+lexer_error :: proc(l: ^Lexer, format: string, args: ..any) -> Token {
+  report_error(l.session, lexer_current_span(l), format, ..args)
+  return {kind = .ERROR}
 }
 
 is_whitespace :: proc(ch: u8) -> bool {
@@ -229,14 +300,32 @@ lexer_skip_whitespace :: proc(l: ^Lexer) {
   }
 }
 
-lexer_decode_string :: proc(l: ^Lexer) -> string {
+lexer_eat_word :: proc(l: ^Lexer) {
+  for !is_whitespace(lexer_peek(l)) && !lexer_is_eof(l) do lexer_eat(l)
+}
+
+lexer_decode_string :: proc(l: ^Lexer) -> Token {
   // opening '"' already consumed
   b := strings.builder_make()
+  ok := true
+
   for !lexer_is_eof(l) {
-    ch := lexer_eat(l)
-    if ch == '"' do return strings.to_string(b)
+    ch := lexer_peek(l)
+
+    if ch == '"' {
+      lexer_eat(l)
+      if !ok do return {kind = .ERROR} // an escape sequence might have failed
+      return make_token(l, .STRING, strings.to_string(b))
+    }
+
+    // unescaped newline: stop without eating '\n' so loc stays accurate
+    if ch == '\n' do break
+
+    lexer_eat(l)
     if ch != '\\' {strings.write_byte(&b, ch); continue}
 
+    // backslash escape sequence
+    if lexer_is_eof(l) || lexer_peek(l) == '\n' do break
     esc := lexer_eat(l)
     switch esc {
     case 'n': strings.write_byte(&b, '\n')
@@ -245,17 +334,15 @@ lexer_decode_string :: proc(l: ^Lexer) -> string {
     case '\\': strings.write_byte(&b, '\\')
     case '"': strings.write_byte(&b, '"')
     case '0': strings.write_byte(&b, 0)
-    case: fmt.panicf("unknown escape sequence '\\%c'", esc)
+    case:
+      span := Span{l.source_id, l.cursor - 2, l.cursor}
+      report_error(l.session, span, "unknown escape sequence '\\%c'", esc)
+      ok = false
     }
   }
-  panic("unterminated string")
-}
 
-make_token :: proc(l: ^Lexer, kind: Token_Kind) -> Token {
-  return {
-    kind = kind,
-    text = l.text[l.start:l.cursor],
-  }
+  // reached eof or '\n' before finding '"'
+  return lexer_error(l, "unterminated string literal")
 }
 
 lexer_next :: proc(l: ^Lexer) -> Maybe(Token) {
@@ -266,18 +353,38 @@ lexer_next :: proc(l: ^Lexer) -> Maybe(Token) {
   if ch == 0 do return nil
 
   switch ch {
-  case '"':
-    text := lexer_decode_string(l)
-    return Token{kind = .STRING, text = text}
+  case '"': return lexer_decode_string(l)
 
   case '0' ..= '9':
-    lexer_seek(l, is_digit)
-    return make_token(l, .INTEGER)
+    lexer_eat_word(l)
+    text := lexer_current_text(l)
+    value, ok := strconv.parse_i64(text)
+    if !ok do return lexer_error(l, "invalid integer literal")
+    return make_token(l, .INTEGER, value)
 
   case:
-    for !is_whitespace(lexer_peek(l)) && !lexer_is_eof(l) do lexer_eat(l)
+    lexer_eat_word(l)
     return make_token(l, .WORD)
   }
+}
+
+lex :: proc(s: ^Session, source_id: Source_Id) -> []Token {
+  lexer := Lexer {
+    session = s,
+    source_id = source_id,
+    text = s.sources[source_id].text,
+  }
+
+  tokens := make([dynamic]Token, s.allocator)
+  for {
+    tok := lexer_next(&lexer).? or_break
+    if tok.kind == .ERROR do continue
+    append(&tokens, tok)
+  }
+  append(&tokens, make_token(&lexer, .EOF))
+
+  shrink(&tokens)
+  return tokens[:]
 }
 
 // == COMPILER ==
@@ -398,7 +505,7 @@ lookup_intrinsic :: proc(word: string) -> (Op_Code, bool) {
 }
 
 Symbol_Tables :: struct {
-  routines: map[string]int, // name -> proc_id
+  procs: map[string]int, // name -> proc_id
   strings: map[string]int, // string (dedup) -> index into program constants
 }
 
@@ -414,28 +521,28 @@ Block :: struct {
   index: int,
 }
 
-compile :: proc(text: string) -> Program {
+compile :: proc(s: ^Session, source_id: Source_Id) -> Program {
+
   program: Program
 
   blocks := make([dynamic]Block, context.temp_allocator)
   symbols: Symbol_Tables
   defer free_all(context.temp_allocator)
 
-  l := lexer_init(text)
-  for {
-    tok := lexer_next(&l).? or_break
+  tokens := lex(s, source_id)
 
+  for tok in tokens {
     switch tok.kind {
     case .INTEGER:
-      num, ok := strconv.parse_i64(tok.text)
-      ensure(ok)
+      num := tok.value.(i64)
       append(&program.ops, {.INT, num})
 
     case .STRING:
       index, exists := symbols.strings[tok.text]
       if !exists {
         index = len(program.constants)
-        append(&program.constants, tok.text)
+        str := tok.value.(string)
+        append(&program.constants, str)
         symbols.strings[tok.text] = index
       }
       append(&program.ops, {.STR, i64(index)})
@@ -483,7 +590,8 @@ compile :: proc(text: string) -> Program {
           append(&program.ops, {code, 0})
         }
 
-    case .ERROR:
+    case .EOF:
+    case .ERROR: unreachable()
     }
   }
 
@@ -492,10 +600,11 @@ compile :: proc(text: string) -> Program {
   return program
 }
 
-compile_file :: proc(path: string) -> Program {
-  bytes, err := os.read_entire_file(path, context.allocator)
+compile_file :: proc(s: ^Session, path: string) -> Program {
+  bytes, err := os.read_entire_file(path, s.allocator)
   if err != nil {fmt.eprintln("failed to read file:", err); os.exit(1)}
-  return compile(string(bytes))
+  source_id := session_add_source(s, path, string(bytes))
+  return compile(s, source_id)
 }
 
 STACK_CAP :: 8192 // 64 KB data stack (8192 * sizeof(i64))
@@ -519,7 +628,7 @@ check_memory_bounds :: proc(addr, size: i64) {
   }
 }
 
-execute :: proc(program: Program, opts: Sim_Opts) {
+emulate :: proc(program: Program, opts: Emu_Opts) {
   mem.zero_item(&vm)
   vm.ops = program.ops[:]
   vm.str_offsets = make([]i64, len(program.constants))
